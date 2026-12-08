@@ -37,7 +37,7 @@ const namespace = "kuberik-system"
 const serviceAccountName = "datadog-controller-controller-manager"
 
 // metricsServiceName is the name of the metrics service of the project
-const metricsServiceName = "datadog-controller-controller-manager-metrics-service"
+const metricsServiceName = "datadog-controller-metrics"
 
 // metricsRoleBindingName is the name of the RBAC that will be created to allow get the metrics data
 const metricsRoleBindingName = "datadog-controller-metrics-binding"
@@ -116,7 +116,7 @@ var _ = Describe("Manager", Ordered, func() {
 				podNames := utils.GetNonEmptyLines(podOutput)
 				g.Expect(podNames).To(HaveLen(1), "expected 1 controller pod running")
 				controllerPodName = podNames[0]
-				g.Expect(controllerPodName).To(ContainSubstring("controller-manager"))
+				g.Expect(controllerPodName).To(ContainSubstring("datadog-controller"))
 
 				// Validate the pod's status
 				cmd = exec.Command("kubectl", "get",

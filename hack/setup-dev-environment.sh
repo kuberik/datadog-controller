@@ -166,7 +166,7 @@ make deploy IMG="datadog-controller:dev-local"
 
 # Patch the controller deployment to use init container for certificates
 echo "Patching controller deployment to setup certificates..."
-kubectl patch deployment -n datadog-controller-system datadog-controller-controller-manager --patch '
+kubectl patch deployment -n kuberik-system datadog-controller --patch '
 spec:
   template:
     spec:
