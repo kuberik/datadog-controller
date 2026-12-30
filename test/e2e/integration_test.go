@@ -240,7 +240,11 @@ spec:
 				"--type",
 				"merge",
 				"-p",
-				`{"status":{"monitorState":"Alert"}}`,
+				// The check never invents the time of an alert: it comes from the resource.
+				fmt.Sprintf(
+					`{"status":{"monitorState":"Alert","monitorStateLastTransitionTime":%q}}`,
+					time.Now().UTC().Format(time.RFC3339),
+				),
 			)
 			_, err = utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
