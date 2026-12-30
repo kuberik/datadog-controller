@@ -38,6 +38,30 @@ type fakeDatadogAPI struct {
 	listedWithTags []string
 	series         []metricSeries
 	queriedMetric  string
+	// untimed leaves monitors and incidents exactly as given; otherwise an
+	// alerting monitor group or an incident without a time is dated fixtureAlertAt,
+	// as Datadog does for a real one.
+	untimed bool
+}
+
+// fixtureAlertAt is the time the fake API gives the alerts that carry none.
+var fixtureAlertAt = time.Now().Add(-30 * time.Minute).Truncate(time.Second)
+
+func (f *fakeDatadogAPI) dated(m datadogMonitorState) datadogMonitorState {
+	if f.untimed {
+		return m
+	}
+	times := map[string]time.Time{}
+	for g, t := range m.GroupTimes {
+		times[g] = t
+	}
+	for g, status := range monitorStatuses(m, nil) {
+		if _, ok := times[g]; !ok && status == monitorStatusAlert {
+			times[g] = fixtureAlertAt
+		}
+	}
+	m.GroupTimes = times
+	return m
 }
 
 func (f *fakeDatadogAPI) QueryMetric(_ context.Context, query string, _ time.Duration) ([]metricSeries, error) {
@@ -50,21 +74,29 @@ func (f *fakeDatadogAPI) GetMonitor(_ context.Context, id int64) (datadogMonitor
 	if !ok {
 		return datadogMonitorState{}, fmt.Errorf("monitor %d not found", id)
 	}
-	return monitor, nil
+	return f.dated(monitor), nil
 }
 
 func (f *fakeDatadogAPI) ListMonitorsByTags(_ context.Context, tags []string) ([]datadogMonitorState, error) {
 	f.listedWithTags = tags
 	monitors := make([]datadogMonitorState, 0, len(f.monitors))
 	for _, monitor := range f.monitors {
-		monitors = append(monitors, monitor)
+		monitors = append(monitors, f.dated(monitor))
 	}
 	return monitors, nil
 }
 
 func (f *fakeDatadogAPI) SearchOpenIncidents(_ context.Context, query string) ([]datadogIncident, error) {
 	f.incidentQuery = query
-	return f.incidents, nil
+	out := make([]datadogIncident, len(f.incidents))
+	copy(out, f.incidents)
+	for i := range out {
+		if out[i].Created == nil && !f.untimed {
+			t := fixtureAlertAt
+			out[i].Created = &t
+		}
+	}
+	return out, nil
 }
 
 var _ = Describe("Datadog class HealthChecks", func() {

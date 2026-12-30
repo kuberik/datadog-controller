@@ -5,6 +5,14 @@ metadata:
   name: manager-role
 rules:
 - apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - datadoghq.com
   resources:
   - datadogmonitors
@@ -15,6 +23,7 @@ rules:
 - apiGroups:
   - kuberik.com
   resources:
+  - datadogincidentchecks
   - healthchecks
   verbs:
   - create
@@ -27,8 +36,23 @@ rules:
 - apiGroups:
   - kuberik.com
   resources:
+  - datadogincidentchecks/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - kuberik.com
+  resources:
+  - datadogincidentchecks/status
   - healthchecks/status
   verbs:
   - get
   - patch
   - update
+- apiGroups:
+  - kuberik.com
+  resources:
+  - datadogproviders
+  verbs:
+  - get
+  - list
+  - watch

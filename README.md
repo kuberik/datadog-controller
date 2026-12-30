@@ -144,7 +144,7 @@ kubectl -n kuberik-system create secret generic datadog-credentials \
   --from-literal=api-key=... --from-literal=app-key=...
 ```
 
-The application key needs the `monitors_read` scope, plus `incident_read` for `datadog-incidents` and `timeseries_query` for observation values. Without credentials, these HealthChecks stay `Pending`.
+The application key needs the `monitors_read` scope, `events_read` for the alert history of monitors, plus `incident_read` for `datadog-incidents` and `timeseries_query` for observation values. Without credentials, these HealthChecks stay `Pending`.
 
 ### Rollout semantics
 

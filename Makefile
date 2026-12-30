@@ -168,11 +168,11 @@ endif
 
 .PHONY: install
 install: ## Install the DatadogMonitor and HealthCheck CRDs this controller watches into the K8s cluster specified in ~/.kube/config.
-	$(KUBECTL) apply --server-side -f vendir/crds/datadog -f vendir/crds/kuberik
+	$(KUBECTL) apply --server-side -f vendir/crds/datadog -f vendir/crds/kuberik -f config/crd/bases
 
 .PHONY: uninstall
 uninstall: ## Uninstall the vendored CRDs from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
-	$(KUBECTL) delete --ignore-not-found=$(ignore-not-found) -f vendir/crds/datadog -f vendir/crds/kuberik
+	$(KUBECTL) delete --ignore-not-found=$(ignore-not-found) -f vendir/crds/datadog -f vendir/crds/kuberik -f config/crd/bases
 
 .PHONY: deploy
 deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in ~/.kube/config.

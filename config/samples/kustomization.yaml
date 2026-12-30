@@ -1,4 +1,6 @@
 ## Append samples of your project ##
 resources:
   - datadogmonitor-sample.yaml
+- v1alpha1_datadogprovider.yaml
+- v1alpha1_datadogincidentcheck.yaml
 # +kubebuilder:scaffold:manifestskustomizesamples

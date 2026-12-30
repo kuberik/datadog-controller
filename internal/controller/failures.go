@@ -18,6 +18,7 @@ package controller
 
 import (
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 
@@ -145,7 +146,9 @@ func incidentFailure(incident datadogIncident, now metav1.Time) kuberikrolloutv1
 func mergeFailures(recorded, current []kuberikrolloutv1alpha1.HealthCheckFailure) []kuberikrolloutv1alpha1.HealthCheckFailure {
 	out := make([]kuberikrolloutv1alpha1.HealthCheckFailure, len(recorded))
 	copy(out, recorded)
+	seen := metav1.Now() // still present in this reading
 	for _, f := range current {
+		f.LastSeenTime = &seen
 		idx := -1
 		for i := range out {
 			if out[i].Source == f.Source && out[i].Kind == f.Kind {
@@ -165,4 +168,21 @@ func mergeFailures(recorded, current []kuberikrolloutv1alpha1.HealthCheckFailure
 		out = out[:maxFailures]
 	}
 	return out
+}
+
+// sameFailures compares two failure lists ignoring lastSeenTime, which moves with every
+// reading: it is refreshed by whatever write happens anyway (a new error time always
+// writes), and must not make a steady check write on every pass.
+func sameFailures(a, b []kuberikrolloutv1alpha1.HealthCheckFailure) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		x, y := a[i], b[i]
+		x.LastSeenTime, y.LastSeenTime = nil, nil
+		if !reflect.DeepEqual(x, y) {
+			return false
+		}
+	}
+	return true
 }
