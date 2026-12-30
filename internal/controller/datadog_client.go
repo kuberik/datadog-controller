@@ -61,6 +61,9 @@ type datadogMonitorState struct {
 	Priority *int64
 	// Groups maps a group name (e.g. "env:prod,service:api") to its status.
 	Groups map[string]string
+	// GroupTimes is when each group last triggered (state.groups[].last_triggered_ts),
+	// for the groups that report it. It is the error time of an alerting group.
+	GroupTimes map[string]time.Time
 }
 
 // datadogIncident is an open Datadog incident matching a HealthCheck query.
@@ -69,6 +72,8 @@ type datadogIncident struct {
 	Title    string
 	// Severity is the incident severity ("SEV-1" ... "SEV-5", "UNKNOWN"), empty when unset.
 	Severity string
+	// Created is when the incident was created, nil when Datadog does not say.
+	Created *time.Time
 }
 
 // datadogAPI is the subset of the Datadog API the HealthCheck classes use.
@@ -82,6 +87,7 @@ type datadogAPIClient struct {
 	monitors  *datadogV1.MonitorsApi
 	incidents *datadogV2.IncidentsApi
 	metrics   *datadogV1.MetricsApi
+	events    *datadogV2.EventsApi
 	apiKey    string
 	appKey    string
 	site      string
@@ -114,6 +120,7 @@ func newDatadogAPIClient(apiKey, appKey, site string, servers datadog.ServerConf
 		monitors:  datadogV1.NewMonitorsApi(apiClient),
 		incidents: datadogV2.NewIncidentsApi(apiClient),
 		metrics:   datadogV1.NewMetricsApi(apiClient),
+		events:    datadogV2.NewEventsApi(apiClient),
 		apiKey:    apiKey,
 		appKey:    appKey,
 		site:      strings.TrimPrefix(strings.TrimPrefix(site, "https://"), "api."),
@@ -205,6 +212,7 @@ func (c *datadogAPIClient) SearchOpenIncidents(ctx context.Context, query string
 				PublicID: incidentAttributes.GetPublicId(),
 				Title:    incidentAttributes.Title,
 				Severity: incidentSeverity(incidentAttributes),
+				Created:  incidentAttributes.Created,
 			})
 		}
 		if len(attributes.Incidents) < incidentSearchPageSz {
@@ -232,6 +240,7 @@ func toMonitorState(monitor datadogV1.Monitor) datadogMonitorState {
 		Type:         string(monitor.GetType()),
 		Query:        monitor.GetQuery(),
 		Groups:       map[string]string{},
+		GroupTimes:   map[string]time.Time{},
 	}
 	if priority, ok := monitor.GetPriorityOk(); ok && priority != nil {
 		state.Priority = priority
@@ -246,6 +255,9 @@ func toMonitorState(monitor datadogV1.Monitor) datadogMonitorState {
 	if monitor.State != nil {
 		for name, group := range monitor.State.Groups {
 			state.Groups[name] = string(group.GetStatus())
+			if ts, ok := group.GetLastTriggeredTsOk(); ok && ts != nil && *ts > 0 {
+				state.GroupTimes[name] = time.Unix(*ts, 0).UTC()
+			}
 		}
 	}
 	return state

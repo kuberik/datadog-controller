@@ -8,8 +8,10 @@ directories:
       - v1.8.0
     path: datadog
   - git:
-      commitTitle: 'feat(healthcheck): say what is failing, and bake only while checks are Healthy (#74)'
-      sha: 1e445713587c8ab042dd40fd22e725743c038ee6
+      commitTitle: 'docs: describe spec.bake on health checks...'
+      sha: 9daae438d9c9b4fafd7bc589deab39f976811c4e
+      tags:
+      - v0.11.0-36-g9daae43
     path: kuberik
-  path: vendor/crds
+  path: vendir/crds
 kind: LockConfig

@@ -39,6 +39,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
+	kuberikcomv1alpha1 "github.com/kuberik/datadog-controller/api/v1alpha1"
 	"github.com/kuberik/datadog-controller/internal/controller"
 	// +kubebuilder:scaffold:imports
 )
@@ -53,6 +54,7 @@ func init() {
 	utilruntime.Must(datadoghqcomv1alpha1.AddToScheme(scheme))
 	utilruntime.Must(kuberikrolloutv1alpha1.AddToScheme(scheme))
 
+	utilruntime.Must(kuberikcomv1alpha1.AddToScheme(scheme))
 	// +kubebuilder:scaffold:scheme
 }
 
@@ -231,6 +233,13 @@ func main() {
 		SkipMonitorWatch: !monitorCRD,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "HealthCheck")
+		os.Exit(1)
+	}
+	if err := (&controller.DatadogIncidentCheckReconciler{
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "DatadogIncidentCheck")
 		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder

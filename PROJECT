@@ -17,4 +17,19 @@ resources:
   domain: kuberik.com
   kind: HealthCheck
   version: v1alpha1
+- api:
+    crdVersion: v1
+    namespaced: true
+  domain: kuberik.com
+  kind: DatadogProvider
+  path: github.com/kuberik/datadog-controller/api/v1alpha1
+  version: v1alpha1
+- api:
+    crdVersion: v1
+    namespaced: true
+  controller: true
+  domain: kuberik.com
+  kind: DatadogIncidentCheck
+  path: github.com/kuberik/datadog-controller/api/v1alpha1
+  version: v1alpha1
 version: "3"

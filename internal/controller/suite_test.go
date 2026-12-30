@@ -35,6 +35,8 @@ import (
 	datadoghqcomv1alpha1 "github.com/DataDog/datadog-operator/api/datadoghq/v1alpha1"
 
 	kuberikrolloutv1alpha1 "github.com/kuberik/rollout-controller/api/v1alpha1"
+
+	kuberikcomv1alpha1 "github.com/kuberik/datadog-controller/api/v1alpha1"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -68,6 +70,9 @@ var _ = BeforeSuite(func() {
 	err = kuberikrolloutv1alpha1.AddToScheme(scheme.Scheme)
 	Expect(err).NotTo(HaveOccurred())
 
+	err = kuberikcomv1alpha1.AddToScheme(scheme.Scheme)
+	Expect(err).NotTo(HaveOccurred())
+
 	// +kubebuilder:scaffold:scheme
 
 	By("bootstrapping test environment")
@@ -75,6 +80,7 @@ var _ = BeforeSuite(func() {
 		CRDDirectoryPaths: []string{
 			filepath.Join("..", "..", "vendir", "crds", "datadog"),
 			filepath.Join("..", "..", "vendir", "crds", "kuberik"),
+			filepath.Join("..", "..", "config", "crd", "bases"),
 		},
 		ErrorIfCRDPathMissing: true,
 	}

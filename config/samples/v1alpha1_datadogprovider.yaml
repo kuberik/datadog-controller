@@ -1,0 +1,10 @@
+apiVersion: kuberik.com/v1alpha1
+kind: DatadogProvider
+metadata:
+  name: default
+  namespace: monitoring
+spec:
+  site: datadoghq.com
+  apiKeySecretRef: {name: datadog-keys, key: api-key}
+  appKeySecretRef: {name: datadog-keys, key: app-key}
+  interval: 60s

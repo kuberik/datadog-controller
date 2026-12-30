@@ -1,0 +1,9 @@
+apiVersion: kuberik.com/v1alpha1
+kind: DatadogIncidentCheck
+metadata:
+  name: shop-incidents
+  namespace: shop
+  labels: {app: api}
+spec:
+  # providerRef unset: the provider named "default" in this namespace, else in "monitoring".
+  query: 'service:shop state:active'

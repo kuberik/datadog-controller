@@ -18,18 +18,20 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"reflect"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	kuberikrolloutv1alpha1 "github.com/kuberik/rollout-controller/api/v1alpha1"
+	"github.com/kuberik/rollout-controller/pkg/bake"
 	obs "github.com/kuberik/rollout-controller/pkg/healthcheck/observation"
 )
 
@@ -77,12 +79,32 @@ func (r *HealthCheckReconciler) reconcileDatadogClassHealthCheck(
 	}
 
 	logger := log.FromContext(ctx)
-	requeue := ctrl.Result{RequeueAfter: pollInterval(healthCheck)}
+	interval := pollInterval(healthCheck)
+	requeue := ctrl.Result{RequeueAfter: interval}
 
-	api, err := r.datadogAPI()
+	// A check generated from a DatadogIncidentCheck reads its query and its
+	// credentials from the producer and its provider; every other check reads
+	// annotations and the controller environment.
+	annotations := healthCheck.Annotations
+	var api datadogAPI
+	if isGeneratedIncidentCheck(healthCheck) {
+		var settings *generatedSettings
+		settings, err = r.generatedIncidentSettings(ctx, healthCheck)
+		if settings != nil {
+			interval = settings.interval
+			requeue = ctrl.Result{RequeueAfter: interval}
+		}
+		if err != nil {
+			logger.Info("Cannot evaluate generated HealthCheck, marking it Pending", "error", err.Error())
+			return requeue, true, r.setPending(ctx, healthCheck, interval, err.Error())
+		}
+		api, annotations = settings.api, settings.annotations
+	} else {
+		api, err = r.datadogAPI()
+	}
 	if err != nil {
 		logger.Info("Datadog API is not configured, marking HealthCheck Pending", "error", err.Error())
-		return requeue, true, r.setStatus(ctx, healthCheck, kuberikrolloutv1alpha1.HealthStatusPending, err.Error())
+		return requeue, true, r.setPending(ctx, healthCheck, interval, err.Error())
 	}
 
 	var unhealthy bool
@@ -90,22 +112,39 @@ func (r *HealthCheckReconciler) reconcileDatadogClassHealthCheck(
 	var observations []observation
 	var failures []kuberikrolloutv1alpha1.HealthCheckFailure
 	now := metav1.Now()
+	// What happened since the last evaluation counts too, when the API can say.
+	blind := false
+	hist := history{strict: strictHistory(healthCheck), since: r.historyStart(healthCheck, now.Time, interval), blind: &blind}
+	hist.api, _ = api.(historyQuerier)
 	if class == HealthCheckClassDatadog {
-		unhealthy, message, observations, failures, err = evaluateMonitors(ctx, api, healthCheck.Annotations, now)
+		unhealthy, message, observations, failures, err = evaluateMonitors(ctx, api, hist, annotations, now)
 	} else {
-		unhealthy, message, observations, failures, err = evaluateIncidents(ctx, api, healthCheck.Annotations, now)
+		unhealthy, message, observations, failures, err = evaluateIncidents(ctx, api, hist, annotations, now)
 	}
 	if err != nil {
 		logger.Info("Datadog evaluation failed, marking HealthCheck Pending", "error", err.Error())
-		return requeue, true, r.setStatus(ctx, healthCheck, kuberikrolloutv1alpha1.HealthStatusPending, err.Error())
+		if errors.Is(err, errUntimedAlert) {
+			ctx = withVerdict(ctx, kuberikrolloutv1alpha1.HealthStatusUnhealthy) // a real failure, only without a time
+		}
+		return requeue, true, r.setPending(ctx, healthCheck, interval, err.Error())
 	}
 
 	status := kuberikrolloutv1alpha1.HealthStatusHealthy
+	if unhealthy && len(failures) == 0 {
+		// Something is failing but nothing it reports has a time of its own, so
+		// there is no error time to write: hold, never stamp now (the clock still ends).
+		ctx = withVerdict(ctx, kuberikrolloutv1alpha1.HealthStatusUnhealthy)
+		return requeue, true, r.setPending(ctx, healthCheck, interval, message)
+	}
 	if unhealthy {
 		status = kuberikrolloutv1alpha1.HealthStatusUnhealthy
 	}
 	failures = applySeverityOverride(failures, healthCheck.Annotations)
-	return requeue, true, r.setStatusWithObservations(ctx, healthCheck, status, message, observations, true, failures...)
+	err = r.setStatusWithObservations(ctx, healthCheck, interval, status, message, observations, true, failures...)
+	if err == nil && !blind {
+		r.recordPoll(healthCheck, now.Time)
+	}
+	return requeue, true, err
 }
 
 func (r *HealthCheckReconciler) datadogAPI() (datadogAPI, error) {
@@ -117,7 +156,9 @@ func (r *HealthCheckReconciler) datadogAPI() (datadogAPI, error) {
 
 // evaluateMonitors is unhealthy while any selected monitor, restricted to the
 // groups matching the group tags, is alerting.
-func evaluateMonitors(ctx context.Context, api datadogAPI, annotations map[string]string, now metav1.Time) (bool, string, []observation, []kuberikrolloutv1alpha1.HealthCheckFailure, error) {
+//
+//nolint:gocyclo // one pass over the monitors: filter, history, verdict, failures
+func evaluateMonitors(ctx context.Context, api datadogAPI, hist history, annotations map[string]string, now metav1.Time) (bool, string, []observation, []kuberikrolloutv1alpha1.HealthCheckFailure, error) {
 	ids, err := parseMonitorIDs(annotations[AnnotationDatadogMonitorIDs])
 	if err != nil {
 		return false, "", nil, nil, err
@@ -157,6 +198,8 @@ func evaluateMonitors(ctx context.Context, api datadogAPI, annotations map[strin
 	var failures []kuberikrolloutv1alpha1.HealthCheckFailure
 	var failureIDs []int64
 	evaluated := 0
+	var historyErr error
+	var untimed []string
 	for _, monitor := range monitors {
 		statuses := monitorStatuses(monitor, groupTags)
 		if len(statuses) == 0 {
@@ -164,11 +207,38 @@ func evaluateMonitors(ctx context.Context, api datadogAPI, annotations map[strin
 		}
 		evaluated++
 		var alertingGroups []string
+		var errAt time.Time // newest time Datadog gives for an alerting group
+		note := func(t time.Time) {
+			if t.After(errAt) {
+				errAt = t
+			}
+		}
 		verdicts := make([]string, 0, len(statuses))
 		for group, status := range statuses {
 			verdicts = append(verdicts, status)
 			if status == monitorStatusAlert {
 				alertingGroups = append(alertingGroups, group)
+				if t, ok := monitor.GroupTimes[group]; ok {
+					note(t)
+				}
+			}
+		}
+		// Alerts since the last evaluation that have already resolved.
+		if hist.api != nil {
+			events, err := hist.api.MonitorAlertsSince(ctx, monitor.ID, hist.since)
+			if err != nil {
+				historyErr = err
+				hist.markBlind()
+			} else {
+				recent, latest := alertedSince(events, groupTags)
+				if len(recent) > 0 {
+					note(latest)
+				}
+				for _, g := range recent {
+					if !contains(alertingGroups, g) {
+						alertingGroups = append(alertingGroups, g)
+					}
+				}
 			}
 		}
 		o := monitorObservation(ctx, querier, monitorFacts{
@@ -177,9 +247,14 @@ func evaluateMonitors(ctx context.Context, api datadogAPI, annotations map[strin
 		}, groupTags, now)
 		o.Message = groupsMessage(alertingGroups)
 		observations = append(observations, o)
+		if len(alertingGroups) > 0 && errAt.IsZero() {
+			// Alerting, but Datadog gives no time for it: not an error we can date.
+			untimed = append(untimed, fmt.Sprintf("%s [%s]", monitor.Name, strings.Join(alertingGroups, "; ")))
+			continue
+		}
 		if len(alertingGroups) > 0 {
 			sort.Strings(alertingGroups)
-			failures = append(failures, alertingMonitorFailure(monitor.Name, monitor.ID, monitor.Priority, alertingGroups, now))
+			failures = append(failures, alertingMonitorFailure(monitor.Name, monitor.ID, monitor.Priority, alertingGroups, metav1.NewTime(errAt)))
 			failureIDs = append(failureIDs, monitor.ID)
 			alerting = append(alerting, fmt.Sprintf("%s [%s]", monitor.Name, strings.Join(alertingGroups, "; ")))
 		}
@@ -189,6 +264,18 @@ func evaluateMonitors(ctx context.Context, api datadogAPI, annotations map[strin
 			len(monitors), groupTags), nil, nil, nil
 	}
 	observations = obs.Sort(observations)
+	// Without the history the check cannot tell a quiet window from a blind one,
+	// so it is never Healthy. An alert that is visible anyway still fails.
+	if historyErr != nil && hist.strict && len(alerting) == 0 {
+		return false, "", nil, nil, historyErr
+	}
+	if historyErr != nil && !hist.strict {
+		observations = append(observations, historyWarning(historyErr, now))
+	}
+	if len(alerting) == 0 && len(untimed) > 0 {
+		sort.Strings(untimed)
+		return false, "", nil, nil, fmt.Errorf("%w, holding: %s", errUntimedAlert, summarize(untimed))
+	}
 	if len(alerting) > 0 {
 		sort.Strings(alerting)
 		sort.Sort(failuresByID{failures, failureIDs})
@@ -237,56 +324,111 @@ func groupMatches(group string, groupTags []string) bool {
 }
 
 // evaluateIncidents is unhealthy while any open incident matches the query.
-func evaluateIncidents(ctx context.Context, api datadogAPI, annotations map[string]string, now metav1.Time) (bool, string, []observation, []kuberikrolloutv1alpha1.HealthCheckFailure, error) {
+func evaluateIncidents(ctx context.Context, api datadogAPI, hist history, annotations map[string]string, now metav1.Time) (bool, string, []observation, []kuberikrolloutv1alpha1.HealthCheckFailure, error) {
 	query := strings.TrimSpace(annotations[AnnotationDatadogIncidentQuery])
 	if query == "" {
 		return false, "", nil, nil, fmt.Errorf("set %s", AnnotationDatadogIncidentQuery)
 	}
-	incidents, err := api.SearchOpenIncidents(ctx, query)
-	if err != nil {
-		return false, "", nil, nil, err
+	var incidents []datadogIncident
+	var resolved = map[int64]bool{}
+	var warning []observation
+	if hist.api != nil {
+		records, err := hist.api.IncidentsSince(ctx, query, hist.since)
+		if err != nil && hist.strict {
+			return false, "", nil, nil, err
+		}
+		if err != nil {
+			// Degrade to the open incidents, with a warning.
+			warning = append(warning, historyWarning(err, now))
+			hist.markBlind()
+			if incidents, err = api.SearchOpenIncidents(ctx, query); err != nil {
+				return false, "", nil, nil, err
+			}
+		}
+		for _, rec := range records {
+			// Open ones, and ones opened since the last evaluation even if they
+			// have closed again. One opened and closed before it is history.
+			if rec.Open || !rec.Created.Before(hist.since) {
+				inc := rec.datadogIncident
+				created := rec.Created
+				inc.Created = &created
+				incidents = append(incidents, inc)
+				resolved[rec.PublicID] = !rec.Open
+			}
+		}
+	} else {
+		var err error
+		incidents, err = api.SearchOpenIncidents(ctx, query)
+		if err != nil {
+			return false, "", nil, nil, err
+		}
 	}
 	if len(incidents) == 0 {
-		return false, "No open Datadog incidents match", []observation{obs.Count(incidentsObservationName, 0, now)}, nil, nil
+		return false, "No open Datadog incidents match", append([]observation{obs.Count(incidentsObservationName, 0, now)}, warning...), nil, nil
 	}
 	described := make([]string, 0, len(incidents))
 	failures := make([]kuberikrolloutv1alpha1.HealthCheckFailure, 0, len(incidents))
+	var untimed []string
 	for _, incident := range incidents {
-		failures = append(failures, incidentFailure(incident, now))
-		described = append(described, fmt.Sprintf("#%d %s", incident.PublicID, incident.Title))
+		d := fmt.Sprintf("#%d %s", incident.PublicID, incident.Title)
+		if incident.Created == nil {
+			// No creation time from Datadog: it cannot be dated, and is never "now".
+			untimed = append(untimed, d)
+			continue
+		}
+		failures = append(failures, incidentFailure(incident, metav1.NewTime(*incident.Created)))
+		if resolved[incident.PublicID] {
+			d += " (resolved)"
+		}
+		described = append(described, d)
 	}
-	count := obs.Count(incidentsObservationName, len(incidents), now)
+	if len(failures) == 0 {
+		return false, "", nil, nil, fmt.Errorf("Datadog incidents open with no creation time reported, holding: %s", summarize(untimed)) //nolint:staticcheck // ST1005: Datadog is a proper noun
+	}
+	count := obs.Count(incidentsObservationName, len(failures), now)
 	count.Message = listMessage(described, ", ")
-	return true, fmt.Sprintf("%d open Datadog incidents: %s", len(incidents), summarize(described)), []observation{count}, failures, nil
+	word := "open "
+	for _, r := range resolved {
+		if r {
+			word = ""
+		}
+	}
+	return true, fmt.Sprintf("%d %sDatadog incidents: %s", len(failures), word, summarize(described)), append([]observation{count}, warning...), failures, nil
 }
 
-// setStatus writes a status and message with no observations: it is used when
+// setPending writes Pending and a message with no observations: it is used when
 // the check cannot be evaluated, and values from an earlier evaluation would
 // still read as a verdict. lastErrorTime is left as it was; only an Unhealthy
-// evaluation stamps it, and the rollout controller clears it on a new
-// deployment or retry.
-func (r *HealthCheckReconciler) setStatus(
+// evaluation writes it, from the time its inputs give, and nothing clears it.
+func (r *HealthCheckReconciler) setPending(
 	ctx context.Context,
 	healthCheck *kuberikrolloutv1alpha1.HealthCheck,
-	status kuberikrolloutv1alpha1.HealthStatus,
+	interval time.Duration,
 	message string,
 ) error {
-	return r.setStatusWithObservations(ctx, healthCheck, status, message, nil, true)
+	return r.setStatusWithObservations(ctx, healthCheck, interval, kuberikrolloutv1alpha1.HealthStatusPending, message, nil, true)
 }
 
-// setStatusWithObservations is setStatus that also writes status.observations
+// setStatusWithObservations is setPending for any status, and also writes status.observations
 // when writeObservations is set; otherwise observations are left as they were
 // (an evaluation error says nothing new about the measured values).
 func (r *HealthCheckReconciler) setStatusWithObservations(
 	ctx context.Context,
 	healthCheck *kuberikrolloutv1alpha1.HealthCheck,
+	interval time.Duration,
 	status kuberikrolloutv1alpha1.HealthStatus,
 	message string,
 	observations []observation,
 	writeObservations bool,
 	failures ...kuberikrolloutv1alpha1.HealthCheckFailure,
 ) error {
-	lastErrorTime := nextLastErrorTime(healthCheck, status)
+	lastErrorTime, ok := nextLastErrorTime(healthCheck, status, failures)
+	verdict := verdictFrom(ctx, status) // bake.Observe is told the provider's own verdict
+	if !ok {
+		// Unhealthy, but nothing it reports carries a time: hold Pending.
+		status = kuberikrolloutv1alpha1.HealthStatusPending
+		failures = nil
+	}
 
 	currentMessage := ""
 	if healthCheck.Status.Message != nil {
@@ -302,19 +444,43 @@ func (r *HealthCheckReconciler) setStatusWithObservations(
 	if len(failures) > 0 {
 		mergedFailures = mergeFailures(healthCheck.Status.Failures, failures)
 	}
-	failuresChanged := !reflect.DeepEqual(mergedFailures, healthCheck.Status.Failures)
-	if healthCheck.Status.Status == status && currentMessage == message && lastErrorTime == healthCheck.Status.LastErrorTime && !observationsChanged && !failuresChanged {
-		return nil
+	failuresChanged := !sameFailures(mergedFailures, healthCheck.Status.Failures)
+	now := metav1.Now()
+	historyChanged := observeHistory(healthCheck, verdict, now.Time, interval)
+	if !historyChanged && healthCheck.Status.Status == status && currentMessage == message && sameTime(lastErrorTime, healthCheck.Status.LastErrorTime) && !observationsChanged && !failuresChanged {
+		return nil // nothing really changed: nothing to write (no periodic stamp)
 	}
 	healthCheck.Status.Failures = mergedFailures
 	if writeObservations {
 		healthCheck.Status.Observations = observations
 	}
 
+	if healthCheck.Status.Status != status {
+		healthCheck.Status.LastChangeTime = &now
+	}
 	healthCheck.Status.Status = status
 	healthCheck.Status.Message = &message
 	healthCheck.Status.LastErrorTime = lastErrorTime
+	healthCheck.Status.LastEvaluatedTime = &now
 	return r.Status().Update(ctx, healthCheck)
+}
+
+// observeHistory keeps the health history (healthySince) for the verdict being
+// written, through the shared bake.Observe, and reports whether it changed anything.
+// A Datadog check watches the same monitor for ever: no identity, only Unhealthy
+// restarts it.
+func observeHistory(healthCheck *kuberikrolloutv1alpha1.HealthCheck, status kuberikrolloutv1alpha1.HealthStatus, now time.Time, interval time.Duration) bool {
+	before := healthCheck.Status.DeepCopy()
+	floorOnRecovery(&healthCheck.Status, *before, status, now, interval)
+	bake.Observe(&healthCheck.Status, status, nil, now, healthCheck.CreationTimestamp.Time)
+	return !equality.Semantic.DeepEqual(before.HealthySince, healthCheck.Status.HealthySince)
+}
+
+func sameTime(a, b *metav1.Time) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.Equal(b)
 }
 
 func pollInterval(healthCheck *kuberikrolloutv1alpha1.HealthCheck) time.Duration {
@@ -369,18 +535,31 @@ func summarize(items []string) string {
 	return fmt.Sprintf("%s and %d more", strings.Join(items[:maxListedInMessage], ", "), len(items)-maxListedInMessage)
 }
 
-// nextLastErrorTime returns the lastErrorTime to write for a new status. It is
-// stamped when the check turns Unhealthy (or is Unhealthy with no time, for
-// example after it was cleared) and otherwise keeps the existing value, so the
-// time of the first failure survives repeated reconciles and recovery.
-func nextLastErrorTime(healthCheck *kuberikrolloutv1alpha1.HealthCheck, status kuberikrolloutv1alpha1.HealthStatus) *metav1.Time {
+// nextLastErrorTime is the lastErrorTime to write for a new status. An Unhealthy
+// verdict takes it from the failures it reports (their FirstSeenTime is the time
+// Datadog gives for the alert, event or incident), moving forward only; any other
+// verdict keeps the existing value, so the witness survives recovery. ok is false
+// for an Unhealthy verdict with no time to report: it must be held Pending, because
+// an error time is never "now".
+func nextLastErrorTime(healthCheck *kuberikrolloutv1alpha1.HealthCheck, status kuberikrolloutv1alpha1.HealthStatus, failures []kuberikrolloutv1alpha1.HealthCheckFailure) (*metav1.Time, bool) {
 	lastErrorTime := healthCheck.Status.LastErrorTime
-	if status == kuberikrolloutv1alpha1.HealthStatusUnhealthy &&
-		(healthCheck.Status.Status != kuberikrolloutv1alpha1.HealthStatusUnhealthy || lastErrorTime == nil) {
-		now := metav1.Now()
-		lastErrorTime = &now
+	if status != kuberikrolloutv1alpha1.HealthStatusUnhealthy {
+		return lastErrorTime, true
 	}
-	return lastErrorTime
+	var newest *metav1.Time
+	for i := range failures {
+		if t := failures[i].FirstSeenTime; !t.IsZero() && (newest == nil || t.After(newest.Time)) {
+			t := t
+			newest = &t
+		}
+	}
+	if newest == nil {
+		return lastErrorTime, false
+	}
+	if lastErrorTime == nil || newest.After(lastErrorTime.Time) {
+		lastErrorTime = newest
+	}
+	return lastErrorTime, true
 }
 
 // failuresByID sorts failures by monitor id, so entries come out in a stable
@@ -395,4 +574,49 @@ func (f failuresByID) Less(i, j int) bool { return f.ids[i] < f.ids[j] }
 func (f failuresByID) Swap(i, j int) {
 	f.ids[i], f.ids[j] = f.ids[j], f.ids[i]
 	f.failures[i], f.failures[j] = f.failures[j], f.failures[i]
+}
+
+// history is what an evaluation may read about the time since the last one.
+type history struct {
+	// strict makes an unreadable history Pending instead of a warning.
+	strict bool
+	api    historyQuerier
+	since  time.Time
+	// blind is set when a history read failed in this evaluation, so the
+	// window it covered is not counted as read.
+	blind *bool
+}
+
+func (h history) markBlind() {
+	if h.blind != nil {
+		*h.blind = true
+	}
+}
+
+func contains(list []string, v string) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+// errUntimedAlert: monitors are alerting but none of them reports a time.
+var errUntimedAlert = errors.New("Datadog monitors alerting with no time reported") //nolint:staticcheck // ST1005: Datadog is a proper noun
+
+type verdictCtxKey struct{}
+
+// withVerdict carries the provider's own verdict to the status writer when what is written
+// is Pending because the failure has no time: no error time is invented, but the failure
+// still ends the run of health.
+func withVerdict(ctx context.Context, v kuberikrolloutv1alpha1.HealthStatus) context.Context {
+	return context.WithValue(ctx, verdictCtxKey{}, v)
+}
+
+func verdictFrom(ctx context.Context, written kuberikrolloutv1alpha1.HealthStatus) kuberikrolloutv1alpha1.HealthStatus {
+	if v, ok := ctx.Value(verdictCtxKey{}).(kuberikrolloutv1alpha1.HealthStatus); ok {
+		return v
+	}
+	return written
 }

@@ -1,0 +1,118 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.18.0
+  name: datadogproviders.kuberik.com
+spec:
+  group: kuberik.com
+  names:
+    kind: DatadogProvider
+    listKind: DatadogProviderList
+    plural: datadogproviders
+    singular: datadogprovider
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          DatadogProvider holds the connection settings of one Datadog account. A
+          provider named "default" in a check's namespace, or in "monitoring", is what
+          checks without a providerRef use.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: DatadogProviderSpec is how to reach one Datadog account.
+            properties:
+              apiKeySecretRef:
+                description: |-
+                  APIKeySecretRef selects the Secret key holding the API key. The Secret is
+                  in the provider's namespace.
+                properties:
+                  key:
+                    description: The key of the secret to select from.  Must be a
+                      valid secret key.
+                    type: string
+                  name:
+                    default: ""
+                    description: |-
+                      Name of the referent.
+                      This field is effectively required, but due to backwards compatibility is
+                      allowed to be empty. Instances of this type with an empty value here are
+                      almost certainly wrong.
+                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                    type: string
+                  optional:
+                    description: Specify whether the Secret or its key must be defined
+                    type: boolean
+                required:
+                - key
+                type: object
+                x-kubernetes-map-type: atomic
+              appKeySecretRef:
+                description: |-
+                  AppKeySecretRef selects the Secret key holding the application key. The
+                  Secret is in the provider's namespace. Its scopes need monitors_read and
+                  incident_read, and events_read: checks read the monitor alert events and the
+                  incidents (resolved ones included) created since their last evaluation, so an
+                  alert that fired and recovered between two polls still counts. Without
+                  events_read a check reports Pending ("API key lacks events_read"), never Healthy.
+                properties:
+                  key:
+                    description: The key of the secret to select from.  Must be a
+                      valid secret key.
+                    type: string
+                  name:
+                    default: ""
+                    description: |-
+                      Name of the referent.
+                      This field is effectively required, but due to backwards compatibility is
+                      allowed to be empty. Instances of this type with an empty value here are
+                      almost certainly wrong.
+                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                    type: string
+                  optional:
+                    description: Specify whether the Secret or its key must be defined
+                    type: boolean
+                required:
+                - key
+                type: object
+                x-kubernetes-map-type: atomic
+              interval:
+                default: 60s
+                description: |-
+                  Interval is how often the checks using this provider are evaluated.
+                  Defaults to 60s; values under 10s count as 10s.
+                type: string
+              site:
+                default: datadoghq.com
+                description: Site is the Datadog site, for example datadoghq.com or
+                  datadoghq.eu.
+                type: string
+            required:
+            - apiKeySecretRef
+            - appKeySecretRef
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true

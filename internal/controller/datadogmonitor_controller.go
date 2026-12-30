@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -30,6 +31,7 @@ import (
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	datadoghqcomv1alpha1 "github.com/DataDog/datadog-operator/api/datadoghq/v1alpha1"
@@ -41,6 +43,11 @@ const (
 	AnnotationKeyHealthCheck = "kuberik.com/health-check"
 	// AnnotationValueHealthCheck is the value that enables HealthCheck creation
 	AnnotationValueHealthCheck = "true"
+	// AnnotationBakeTime is how long the generated HealthCheck must stay healthy
+	// (spec.bake.time), a Go duration such as 30m.
+	AnnotationBakeTime = "kuberik.com/bake-time"
+	// AnnotationBakeMinTime is the floor for the bake time (spec.bake.minTime).
+	AnnotationBakeMinTime = "kuberik.com/bake-min-time"
 )
 
 // DatadogMonitorReconciler reconciles a DatadogMonitor object
@@ -102,73 +109,96 @@ func (r *DatadogMonitorReconciler) shouldCreateHealthCheck(monitor *datadoghqcom
 	return exists && value == AnnotationValueHealthCheck
 }
 
-// ensureHealthCheck ensures that a HealthCheck resource exists for the DatadogMonitor
+// ensureHealthCheck ensures that a HealthCheck resource exists for the
+// DatadogMonitor and matches it: labels, annotations, class, sourceRef and bake
+// are synced on every reconcile, not only at creation. Status is never written
+// here, so a provider's health history and lastEvaluatedTime are left
+// alone.
 func (r *DatadogMonitorReconciler) ensureHealthCheck(ctx context.Context, monitor *datadoghqcomv1alpha1.DatadogMonitor) error {
 	logger := log.FromContext(ctx)
+	healthCheckName := healthCheckNameFor(monitor)
 
-	// Generate HealthCheck name
-	healthCheckName := fmt.Sprintf("datadog-check-%s", monitor.Name)
+	existing := &kuberikrolloutv1alpha1.HealthCheck{}
+	err := r.Get(ctx, client.ObjectKey{Namespace: monitor.Namespace, Name: healthCheckName}, existing)
+	switch {
+	case err == nil && !isOwnedBy(existing, monitor):
+		// Not ours to rewrite.
+		logger.Info("HealthCheck exists and is not owned by this DatadogMonitor, leaving it alone", "name", healthCheckName)
+		return nil
+	case err != nil && !errors.IsNotFound(err):
+		return fmt.Errorf("failed to get existing HealthCheck: %w", err)
+	}
 
-	// Check if HealthCheck already exists
-	existingHealthCheck := &kuberikrolloutv1alpha1.HealthCheck{}
-	err := r.Get(ctx, client.ObjectKey{
-		Namespace: monitor.Namespace,
-		Name:      healthCheckName,
-	}, existingHealthCheck)
-
-	if err != nil && errors.IsNotFound(err) {
-		// Create new HealthCheck
-		healthCheck := &kuberikrolloutv1alpha1.HealthCheck{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      healthCheckName,
-				Namespace: monitor.Namespace,
-				Labels:    make(map[string]string),
-				Annotations: map[string]string{
-					"kuberik.com/datadog-monitor-name": monitor.Name,
-					"kuberik.com/datadog-monitor-uid":  string(monitor.UID),
-				},
-			},
-			Spec: kuberikrolloutv1alpha1.HealthCheckSpec{Class: ptr.To(HealthCheckClassDatadogMonitorCRD)},
-		}
-
-		// Copy all labels from the monitor
-		for key, value := range monitor.Labels {
-			healthCheck.Labels[key] = value
-		}
-		// Add our required labels
-		healthCheck.Labels["kuberik.com/datadog-monitor"] = monitor.Name
-		healthCheck.Labels["kuberik.com/managed-by"] = "datadog-controller"
-
-		// Copy all annotations from the monitor (except our internal ones)
-		for key, value := range monitor.Annotations {
-			if key != AnnotationKeyHealthCheck {
-				healthCheck.Annotations[key] = value
-			}
-		}
-
-		// Set owner reference
+	healthCheck := &kuberikrolloutv1alpha1.HealthCheck{ObjectMeta: metav1.ObjectMeta{Name: healthCheckName, Namespace: monitor.Namespace}}
+	op, err := controllerutil.CreateOrUpdate(ctx, r.Client, healthCheck, func() error {
 		if err := ctrl.SetControllerReference(monitor, healthCheck, r.Scheme); err != nil {
 			return fmt.Errorf("failed to set controller reference: %w", err)
 		}
+		desired := desiredMonitorHealthCheck(monitor)
+		healthCheck.Labels = desired.Labels
+		healthCheck.Annotations = desired.Annotations
+		healthCheck.Spec = desired.Spec
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("failed to sync HealthCheck: %w", err)
+	}
+	if op != controllerutil.OperationResultNone {
+		logger.Info("Synced HealthCheck", "name", healthCheckName, "namespace", monitor.Namespace, "operation", op)
+	}
+	return nil
+}
 
-		logger.Info("Creating new HealthCheck", "name", healthCheckName, "namespace", monitor.Namespace)
-		if err := r.Create(ctx, healthCheck); err != nil {
-			return fmt.Errorf("failed to create HealthCheck: %w", err)
-		}
-	} else if err != nil {
-		return fmt.Errorf("failed to get existing HealthCheck: %w", err)
-	} else if isOwnedBy(existingHealthCheck, monitor) &&
-		ptr.Deref(existingHealthCheck.Spec.Class, "") != HealthCheckClassDatadogMonitorCRD {
-		// HealthChecks generated before the class existed have none; set it in place.
-		original := existingHealthCheck.DeepCopy()
-		existingHealthCheck.Spec.Class = ptr.To(HealthCheckClassDatadogMonitorCRD)
-		logger.Info("Setting HealthCheck class", "name", healthCheckName, "class", HealthCheckClassDatadogMonitorCRD)
-		if err := r.Patch(ctx, existingHealthCheck, client.MergeFrom(original)); err != nil {
-			return fmt.Errorf("failed to set HealthCheck class: %w", err)
+func healthCheckNameFor(monitor *datadoghqcomv1alpha1.DatadogMonitor) string {
+	return fmt.Sprintf("datadog-check-%s", monitor.Name)
+}
+
+// desiredMonitorHealthCheck is the HealthCheck a DatadogMonitor stands for,
+// without its owner reference. Labels and annotations are the monitor's, wholesale,
+// except the annotations this controller consumes: the enabling annotation and the
+// bake annotations, which become spec.bake.
+func desiredMonitorHealthCheck(monitor *datadoghqcomv1alpha1.DatadogMonitor) *kuberikrolloutv1alpha1.HealthCheck {
+	labels := map[string]string{}
+	for key, value := range monitor.Labels {
+		labels[key] = value
+	}
+	labels["kuberik.com/datadog-monitor"] = monitor.Name
+	labels["kuberik.com/managed-by"] = "datadog-controller"
+
+	annotations := map[string]string{}
+	for key, value := range monitor.Annotations {
+		switch key {
+		case AnnotationKeyHealthCheck, AnnotationBakeTime, AnnotationBakeMinTime:
+		default:
+			annotations[key] = value
 		}
 	}
+	annotations["kuberik.com/datadog-monitor-name"] = monitor.Name
+	annotations["kuberik.com/datadog-monitor-uid"] = string(monitor.UID)
 
-	return nil
+	healthCheck := &kuberikrolloutv1alpha1.HealthCheck{}
+	healthCheck.Labels, healthCheck.Annotations = labels, annotations
+	healthCheck.Spec.Class = ptr.To(HealthCheckClassDatadogMonitorCRD)
+	healthCheck.Spec.SourceRef = &kuberikrolloutv1alpha1.HealthCheckSourceRef{
+		APIVersion: datadoghqcomv1alpha1.GroupVersion.String(), Kind: datadogMonitorKind, Name: monitor.Name,
+	}
+	healthCheck.Spec.Bake = bakeFromAnnotations(monitor.Annotations)
+	return healthCheck
+}
+
+// bakeFromAnnotations reads kuberik.com/bake-time and kuberik.com/bake-min-time.
+// A missing, unparsable or non-positive bake-time means no bake; a bake-min-time
+// that is unparsable, non-positive or longer than the bake time is ignored.
+func bakeFromAnnotations(annotations map[string]string) *kuberikrolloutv1alpha1.BakeSpec {
+	bakeTime, err := time.ParseDuration(strings.TrimSpace(annotations[AnnotationBakeTime]))
+	if err != nil || bakeTime <= 0 {
+		return nil
+	}
+	bake := &kuberikrolloutv1alpha1.BakeSpec{Time: &metav1.Duration{Duration: bakeTime}}
+	if minTime, err := time.ParseDuration(strings.TrimSpace(annotations[AnnotationBakeMinTime])); err == nil && minTime > 0 && minTime <= bakeTime {
+		bake.MinTime = &metav1.Duration{Duration: minTime}
+	}
+	return bake
 }
 
 // isOwnedBy reports whether the HealthCheck is owned by the DatadogMonitor.
@@ -187,7 +217,7 @@ func (r *DatadogMonitorReconciler) cleanupHealthCheckIfNeeded(ctx context.Contex
 	logger := log.FromContext(ctx)
 
 	// Generate HealthCheck name
-	healthCheckName := fmt.Sprintf("datadog-check-%s", monitor.Name)
+	healthCheckName := healthCheckNameFor(monitor)
 
 	// Check if HealthCheck exists
 	existingHealthCheck := &kuberikrolloutv1alpha1.HealthCheck{}

@@ -32,6 +32,9 @@ import (
 	kuberikrolloutv1alpha1 "github.com/kuberik/rollout-controller/api/v1alpha1"
 )
 
+// alertAt is the transition time the DatadogMonitor fixtures report for an alert.
+var alertAt = time.Now().Add(-time.Hour).Truncate(time.Second)
+
 var _ = Describe("HealthCheck Controller", func() {
 	Context("When reconciling a HealthCheck", func() {
 		const resourceName = "test-healthcheck"
@@ -145,6 +148,7 @@ var _ = Describe("HealthCheck Controller", func() {
 			ctx := context.Background()
 			By("Setting DatadogMonitor to Alert state")
 			datadogMonitor.Status.MonitorState = datadoghqcomv1alpha1.DatadogMonitorStateAlert
+			datadogMonitor.Status.MonitorStateLastTransitionTime = &metav1.Time{Time: alertAt}
 			Expect(k8sClient.Status().Update(ctx, datadogMonitor)).To(Succeed())
 
 			By("Reconciling the HealthCheck")
@@ -172,6 +176,7 @@ var _ = Describe("HealthCheck Controller", func() {
 		It("writes status.message and names the alerting groups on the observation", func() {
 			ctx := context.Background()
 			datadogMonitor.Status.MonitorState = datadoghqcomv1alpha1.DatadogMonitorStateAlert
+			datadogMonitor.Status.MonitorStateLastTransitionTime = &metav1.Time{Time: alertAt}
 			datadogMonitor.Status.TriggeredState = []datadoghqcomv1alpha1.DatadogMonitorTriggeredState{
 				{MonitorGroup: "env:prod,service:payments", State: datadoghqcomv1alpha1.DatadogMonitorStateAlert},
 				{MonitorGroup: "env:prod,service:checkout", State: datadoghqcomv1alpha1.DatadogMonitorStateAlert},
@@ -193,6 +198,7 @@ var _ = Describe("HealthCheck Controller", func() {
 		It("goes Pending with a message, keeping lastErrorTime, when the DatadogMonitor is gone", func() {
 			ctx := context.Background()
 			datadogMonitor.Status.MonitorState = datadoghqcomv1alpha1.DatadogMonitorStateAlert
+			datadogMonitor.Status.MonitorStateLastTransitionTime = &metav1.Time{Time: alertAt}
 			Expect(k8sClient.Status().Update(ctx, datadogMonitor)).To(Succeed())
 			r := &HealthCheckReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
 			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
@@ -248,6 +254,7 @@ var _ = Describe("HealthCheck Controller", func() {
 			ctx := context.Background()
 			By("Setting DatadogMonitor to Alert state to create lastErrorTime")
 			datadogMonitor.Status.MonitorState = datadoghqcomv1alpha1.DatadogMonitorStateAlert
+			datadogMonitor.Status.MonitorStateLastTransitionTime = &metav1.Time{Time: alertAt}
 			Expect(k8sClient.Status().Update(ctx, datadogMonitor)).To(Succeed())
 
 			By("Reconciling the HealthCheck to set Unhealthy status")
@@ -297,6 +304,7 @@ var _ = Describe("HealthCheck Controller", func() {
 			ctx := context.Background()
 			By("Setting DatadogMonitor to Alert state to create lastErrorTime")
 			datadogMonitor.Status.MonitorState = datadoghqcomv1alpha1.DatadogMonitorStateAlert
+			datadogMonitor.Status.MonitorStateLastTransitionTime = &metav1.Time{Time: alertAt}
 			Expect(k8sClient.Status().Update(ctx, datadogMonitor)).To(Succeed())
 
 			By("Reconciling the HealthCheck to set Unhealthy status")
@@ -346,6 +354,7 @@ var _ = Describe("HealthCheck Controller", func() {
 			ctx := context.Background()
 			By("Setting DatadogMonitor to Alert state")
 			datadogMonitor.Status.MonitorState = datadoghqcomv1alpha1.DatadogMonitorStateAlert
+			datadogMonitor.Status.MonitorStateLastTransitionTime = &metav1.Time{Time: alertAt}
 			Expect(k8sClient.Status().Update(ctx, datadogMonitor)).To(Succeed())
 
 			By("Reconciling the HealthCheck")
@@ -382,6 +391,7 @@ var _ = Describe("HealthCheck Controller", func() {
 
 			By("Setting DatadogMonitor back to Alert state")
 			datadogMonitor.Status.MonitorState = datadoghqcomv1alpha1.DatadogMonitorStateAlert
+			datadogMonitor.Status.MonitorStateLastTransitionTime = &metav1.Time{Time: alertAt}
 			Expect(k8sClient.Status().Update(ctx, datadogMonitor)).To(Succeed())
 
 			By("Waiting a moment to ensure timestamp difference")
@@ -405,11 +415,13 @@ var _ = Describe("HealthCheck Controller", func() {
 			Expect(updatedHealthCheck.Status.LastErrorTime).NotTo(BeNil())
 			// Since metav1.Now() might return the same time within the same second,
 			// we just verify that the field is properly set and not nil
-			Expect(updatedHealthCheck.Status.LastErrorTime.Time).To(BeTemporally(">=", firstErrorTime.Time))
+			Expect(updatedHealthCheck.Status.LastErrorTime.Time.UTC()).To(Equal(alertAt.UTC()))
+			_ = firstErrorTime
 		})
 
 		Context("lastErrorTime while a monitor keeps alerting", func() {
 			var reconciler *HealthCheckReconciler
+			transitionAt := alertAt
 			reconcileOnce := func() {
 				_, err := reconciler.Reconcile(context.Background(), reconcile.Request{NamespacedName: typeNamespacedName})
 				Expect(err).NotTo(HaveOccurred())
@@ -421,9 +433,11 @@ var _ = Describe("HealthCheck Controller", func() {
 			}
 			setMonitor := func(state datadoghqcomv1alpha1.DatadogMonitorState) {
 				datadogMonitor.Status.MonitorState = state
+				datadogMonitor.Status.MonitorStateLastTransitionTime = &metav1.Time{Time: transitionAt}
 				Expect(k8sClient.Status().Update(context.Background(), datadogMonitor)).To(Succeed())
 			}
 			JustBeforeEach(func() {
+				transitionAt = alertAt
 				reconciler = &HealthCheckReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
 			})
 
@@ -451,7 +465,7 @@ var _ = Describe("HealthCheck Controller", func() {
 				reconcileOnce()
 				Expect(fetch().Status.LastErrorTime.Equal(first)).To(BeTrue())
 
-				time.Sleep(1100 * time.Millisecond)
+				transitionAt = transitionAt.Add(time.Minute)
 				setMonitor(datadoghqcomv1alpha1.DatadogMonitorStateAlert)
 				reconcileOnce()
 				again := fetch()
@@ -459,7 +473,7 @@ var _ = Describe("HealthCheck Controller", func() {
 				Expect(again.Status.LastErrorTime.After(first.Time)).To(BeTrue())
 			})
 
-			It("stamps now when the time was cleared while the monitor is still alerting", func() {
+			It("takes the time from the monitor again, never now, when it was cleared while the monitor is still alerting", func() {
 				setMonitor(datadoghqcomv1alpha1.DatadogMonitorStateAlert)
 				reconcileOnce()
 				hc := fetch()
@@ -468,7 +482,7 @@ var _ = Describe("HealthCheck Controller", func() {
 				Expect(k8sClient.Status().Update(context.Background(), hc)).To(Succeed())
 
 				reconcileOnce()
-				Expect(fetch().Status.LastErrorTime).NotTo(BeNil())
+				Expect(fetch().Status.LastErrorTime.Time.UTC()).To(Equal(alertAt.UTC()))
 			})
 		})
 

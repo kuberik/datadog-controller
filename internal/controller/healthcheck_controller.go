@@ -19,8 +19,8 @@ package controller
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"strconv"
+	"sync"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -51,9 +51,20 @@ type HealthCheckReconciler struct {
 	// Datadog Operator CRD is not installed; the API-based classes
 	// (datadog, datadog-incidents) do not need it.
 	SkipMonitorWatch bool
+
+	// polled remembers, per check, the end of the last history window whose
+	// verdict was persisted (see historyStart).
+	polled sync.Map // types.NamespacedName -> time.Time
+	// APIForProvider builds the Datadog client of a DatadogProvider from its
+	// keys and site. Nil builds the real client; tests set it.
+	APIForProvider func(apiKey, appKey, site string) datadogAPI
 }
 
 const datadogMonitorKind = "DatadogMonitor"
+
+// monitorRequeue is how often a HealthCheck generated from a DatadogMonitor is
+// refreshed from the monitor's status.
+const monitorRequeue = 30 * time.Second
 
 // +kubebuilder:rbac:groups=kuberik.com,resources=healthchecks,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=kuberik.com,resources=healthchecks/status,verbs=get;update;patch
@@ -99,12 +110,12 @@ func (r *HealthCheckReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if datadogMonitor == nil {
 		// No owner found: the check cannot run, so it is Pending with no
 		// observations (stale ones would still read as failing).
-		if err := r.updateHealthCheckStatus(ctx, healthCheck, kuberikrolloutv1alpha1.HealthStatusPending,
-			healthCheck.Status.LastErrorTime, "DatadogMonitor not found", nil, []observation(nil)); err != nil {
+		if err := r.updateHealthCheckStatus(ctx, healthCheck, monitorRequeue, kuberikrolloutv1alpha1.HealthStatusPending,
+			"DatadogMonitor not found", nil, []observation(nil)); err != nil {
 			logger.Error(err, "Failed to update HealthCheck status")
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		return ctrl.Result{RequeueAfter: monitorRequeue}, nil
 	}
 
 	// Update HealthCheck status based on DatadogMonitor status
@@ -114,7 +125,7 @@ func (r *HealthCheckReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 
 	// Requeue every 30 seconds to keep status updated
-	return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+	return ctrl.Result{RequeueAfter: monitorRequeue}, nil
 }
 
 // isManagedByDatadogController checks if the HealthCheck is managed by our controller
@@ -185,42 +196,28 @@ func (r *HealthCheckReconciler) updateHealthCheckStatusFromMonitor(ctx context.C
 	logger := log.FromContext(ctx)
 
 	var healthStatus kuberikrolloutv1alpha1.HealthStatus
-	var lastErrorTime *metav1.Time
 
 	// Determine health status based on monitor state
 	switch monitor.Status.MonitorState {
 	case datadoghqcomv1alpha1.DatadogMonitorStateOK:
 		healthStatus = kuberikrolloutv1alpha1.HealthStatusHealthy
-		// Don't reset lastErrorTime - keep the existing value
-		lastErrorTime = healthCheck.Status.LastErrorTime
 	case datadoghqcomv1alpha1.DatadogMonitorStateAlert:
 		healthStatus = kuberikrolloutv1alpha1.HealthStatusUnhealthy
-		lastErrorTime = nextLastErrorTime(healthCheck, healthStatus)
 	case datadoghqcomv1alpha1.DatadogMonitorStateWarn:
 		// Warning state is considered pending (not explicitly failed)
 		healthStatus = kuberikrolloutv1alpha1.HealthStatusPending
-		// Don't reset lastErrorTime - keep the existing value
-		lastErrorTime = healthCheck.Status.LastErrorTime
 	case datadoghqcomv1alpha1.DatadogMonitorStateNoData:
 		// No data state is considered pending
 		healthStatus = kuberikrolloutv1alpha1.HealthStatusPending
-		// Don't reset lastErrorTime - keep the existing value
-		lastErrorTime = healthCheck.Status.LastErrorTime
 	case datadoghqcomv1alpha1.DatadogMonitorStateSkipped:
 		// Skipped state is considered pending
 		healthStatus = kuberikrolloutv1alpha1.HealthStatusPending
-		// Don't reset lastErrorTime - keep the existing value
-		lastErrorTime = healthCheck.Status.LastErrorTime
 	case datadoghqcomv1alpha1.DatadogMonitorStateIgnored:
 		// Ignored state is considered pending
 		healthStatus = kuberikrolloutv1alpha1.HealthStatusPending
-		// Don't reset lastErrorTime - keep the existing value
-		lastErrorTime = healthCheck.Status.LastErrorTime
 	default:
 		// Unknown state is considered pending
 		healthStatus = kuberikrolloutv1alpha1.HealthStatusPending
-		// Don't reset lastErrorTime - keep the existing value
-		lastErrorTime = healthCheck.Status.LastErrorTime
 	}
 
 	logger.Info("Updating HealthCheck status from monitor",
@@ -265,24 +262,80 @@ func (r *HealthCheckReconciler) updateHealthCheckStatusFromMonitor(ctx context.C
 	message := fmt.Sprintf("Monitor %s is %s", facts.Name, monitorStateLabel(monitor.Status.MonitorState))
 	var failures []kuberikrolloutv1alpha1.HealthCheckFailure
 	if monitor.Status.MonitorState == datadoghqcomv1alpha1.DatadogMonitorStateAlert {
-		var priority *int64
-		if monitor.Spec.Priority != 0 {
-			priority = &monitor.Spec.Priority
+		// The error time is when the monitor entered Alert (or its alerting groups
+		// did), as the resource says. Without one the check holds Pending.
+		if at, ok := monitorAlertTime(monitor); ok {
+			var priority *int64
+			if monitor.Spec.Priority != 0 {
+				priority = &monitor.Spec.Priority
+			}
+			failures = applySeverityOverride([]kuberikrolloutv1alpha1.HealthCheckFailure{
+				alertingMonitorFailure(facts.Name, 0, priority, alertingGroups, metav1.NewTime(at)),
+			}, healthCheck.Annotations)
+		} else {
+			healthStatus = kuberikrolloutv1alpha1.HealthStatusPending
+			message += ", but its resource carries no time for the alert; holding"
 		}
-		failures = applySeverityOverride([]kuberikrolloutv1alpha1.HealthCheckFailure{
-			alertingMonitorFailure(facts.Name, 0, priority, alertingGroups, metav1.Now()),
-		}, healthCheck.Annotations)
 	}
-	return r.updateHealthCheckStatus(ctx, healthCheck, healthStatus, lastErrorTime, message, failures, []observation{o})
+	// A monitor that alerted since the last evaluation and recovered still counts.
+	var historyEnd time.Time // set when the history was read
+	if hq, ok := r.historyAPI(); ok && monitor.Status.ID != 0 && healthStatus != kuberikrolloutv1alpha1.HealthStatusUnhealthy {
+		polledAt := time.Now()
+		events, herr := hq.MonitorAlertsSince(ctx, int64(monitor.Status.ID), r.historyStart(healthCheck, polledAt, monitorRequeue))
+		switch {
+		case herr != nil && !strictHistory(healthCheck):
+			// A monitor that predates the history read keeps its verdict.
+			return r.updateHealthCheckStatus(ctx, healthCheck, monitorRequeue, healthStatus,
+				message, failures, []observation{o, historyWarning(herr, metav1.Now())})
+		case herr != nil && healthStatus == kuberikrolloutv1alpha1.HealthStatusHealthy:
+			// Not Healthy while blind to the history.
+			return r.updateHealthCheckStatus(ctx, healthCheck, monitorRequeue, kuberikrolloutv1alpha1.HealthStatusPending,
+				herr.Error(), nil, []observation{o})
+		case herr == nil:
+			historyEnd = polledAt
+			if groups, latest := alertedSince(events, nil); len(groups) > 0 {
+				healthStatus = kuberikrolloutv1alpha1.HealthStatusUnhealthy
+				message = fmt.Sprintf("Monitor %s alerted at %s and has recovered", facts.Name, latest.UTC().Format(time.RFC3339))
+				o.Message = groupsMessage(nil)
+				failures = applySeverityOverride([]kuberikrolloutv1alpha1.HealthCheckFailure{
+					alertingMonitorFailure(facts.Name, 0, nil, nil, metav1.NewTime(latest)),
+				}, healthCheck.Annotations)
+			}
+		}
+	}
+	err := r.updateHealthCheckStatus(ctx, healthCheck, monitorRequeue, healthStatus, message, failures, []observation{o})
+	if err == nil && !historyEnd.IsZero() {
+		r.recordPoll(healthCheck, historyEnd)
+	}
+	return err
+}
+
+// historyAPI is the Datadog client when it can read history.
+func (r *HealthCheckReconciler) historyAPI() (historyQuerier, bool) {
+	api, err := r.datadogAPI()
+	if err != nil {
+		return nil, false
+	}
+	hq, ok := api.(historyQuerier)
+	return hq, ok
 }
 
 // updateHealthCheckStatus updates the HealthCheck status
-func (r *HealthCheckReconciler) updateHealthCheckStatus(ctx context.Context, healthCheck *kuberikrolloutv1alpha1.HealthCheck, status kuberikrolloutv1alpha1.HealthStatus, lastErrorTime *metav1.Time, message string, failures []kuberikrolloutv1alpha1.HealthCheckFailure, observations ...[]observation) error {
+func (r *HealthCheckReconciler) updateHealthCheckStatus(ctx context.Context, healthCheck *kuberikrolloutv1alpha1.HealthCheck, interval time.Duration, status kuberikrolloutv1alpha1.HealthStatus, message string, failures []kuberikrolloutv1alpha1.HealthCheckFailure, observations ...[]observation) error {
+	lastErrorTime, ok := nextLastErrorTime(healthCheck, status, failures)
+	verdict := verdictFrom(ctx, status) // bake.Observe is told the provider's own verdict
+	if !ok {
+		// Unhealthy with no time from its inputs: hold Pending, never stamp now.
+		status = kuberikrolloutv1alpha1.HealthStatusPending
+		failures = nil
+	}
 	mergedFailures := healthCheck.Status.Failures
 	if len(failures) > 0 {
 		mergedFailures = mergeFailures(healthCheck.Status.Failures, failures)
 	}
-	failuresChanged := !reflect.DeepEqual(mergedFailures, healthCheck.Status.Failures)
+	failuresChanged := !sameFailures(mergedFailures, healthCheck.Status.Failures)
+	now := metav1.Now()
+	historyChanged := observeHistory(healthCheck, verdict, now.Time, interval)
 	// Only update if status has changed
 	var merged []observation
 	observationsChanged := false
@@ -290,14 +343,15 @@ func (r *HealthCheckReconciler) updateHealthCheckStatus(ctx context.Context, hea
 	if writeObservations {
 		merged, observationsChanged = obs.Merge(healthCheck.Status.Observations, observations[0])
 	}
-	if !observationsChanged && !failuresChanged && healthCheck.Status.Status == status &&
+	if !historyChanged && !observationsChanged && !failuresChanged && healthCheck.Status.Status == status &&
 		ptr.Deref(healthCheck.Status.Message, "") == message &&
-		((healthCheck.Status.LastErrorTime == nil && lastErrorTime == nil) ||
-			(healthCheck.Status.LastErrorTime != nil && lastErrorTime != nil &&
-				healthCheck.Status.LastErrorTime.Equal(lastErrorTime))) {
-		return nil
+		sameTime(healthCheck.Status.LastErrorTime, lastErrorTime) {
+		return nil // nothing really changed: nothing to write (no periodic stamp)
 	}
 
+	if healthCheck.Status.Status != status {
+		healthCheck.Status.LastChangeTime = &now
+	}
 	healthCheck.Status.Status = status
 	healthCheck.Status.Message = &message
 	healthCheck.Status.LastErrorTime = lastErrorTime
@@ -305,6 +359,7 @@ func (r *HealthCheckReconciler) updateHealthCheckStatus(ctx context.Context, hea
 	if writeObservations {
 		healthCheck.Status.Observations = merged
 	}
+	healthCheck.Status.LastEvaluatedTime = &now
 
 	return r.Status().Update(ctx, healthCheck)
 }
@@ -345,7 +400,7 @@ func (r *HealthCheckReconciler) enqueueHealthChecksForMonitor(ctx context.Contex
 // SetupWithManager sets up the controller with the Manager.
 func (r *HealthCheckReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	b := ctrl.NewControllerManagedBy(mgr).
-		For(&kuberikrolloutv1alpha1.HealthCheck{}, builder.WithPredicates(obs.IgnoreObservationOnlyUpdates()))
+		For(&kuberikrolloutv1alpha1.HealthCheck{}, builder.WithPredicates(obs.IgnoreObservationOnlyUpdates(), ignoreLastEvaluatedOnly))
 	if !r.SkipMonitorWatch {
 		b = b.Watches(
 			&datadoghqcomv1alpha1.DatadogMonitor{},
@@ -361,4 +416,20 @@ func monitorStateLabel(state datadoghqcomv1alpha1.DatadogMonitorState) string {
 		return "unknown"
 	}
 	return string(state)
+}
+
+// monitorAlertTime is when the DatadogMonitor resource says the monitor went
+// into Alert: the newest transition time of its alerting groups, else the
+// transition time of the monitor's state. False when the resource has neither.
+func monitorAlertTime(monitor *datadoghqcomv1alpha1.DatadogMonitor) (time.Time, bool) {
+	var best time.Time
+	for _, t := range monitor.Status.TriggeredState {
+		if t.State == datadoghqcomv1alpha1.DatadogMonitorStateAlert && t.LastTransitionTime.After(best) {
+			best = t.LastTransitionTime.Time
+		}
+	}
+	if best.IsZero() && monitor.Status.MonitorStateLastTransitionTime != nil {
+		best = monitor.Status.MonitorStateLastTransitionTime.Time
+	}
+	return best, !best.IsZero()
 }
