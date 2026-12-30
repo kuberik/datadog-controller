@@ -22,11 +22,11 @@ resources:
 # default, aiding admins in cluster management. Those roles are
 # not used by the datadog-controller itself. You can comment the following lines
 # if you do not want those helpers be installed with your Project.
-- datadogincidentcheck_admin_role.yaml
-- datadogincidentcheck_editor_role.yaml
-- datadogincidentcheck_viewer_role.yaml
-- datadogprovider_admin_role.yaml
-- datadogprovider_editor_role.yaml
-- datadogprovider_viewer_role.yaml
+  - datadogincidentcheck_admin_role.yaml
+  - datadogincidentcheck_editor_role.yaml
+  - datadogincidentcheck_viewer_role.yaml
+  - datadogprovider_admin_role.yaml
+  - datadogprovider_editor_role.yaml
+  - datadogprovider_viewer_role.yaml
 
 
